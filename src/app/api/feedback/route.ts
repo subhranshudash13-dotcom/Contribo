@@ -5,6 +5,7 @@ import {
   isValidEmail,
   parseMutationBody,
   privateNoStoreHeaders,
+  requireSameOrigin,
 } from '@/lib/api';
 import { auth } from '@/auth';
 import { normalizeFeedbackCategory } from '@/lib/feedback-categories.mjs';
@@ -17,9 +18,21 @@ import { safeLogError } from '@/lib/security';
  */
 export async function POST(req: Request) {
   try {
+    const originError = requireSameOrigin(req);
+    if (originError) return originError;
     const session = await auth();
     const body = await parseMutationBody(req);
     if (isNextResponse(body)) return body;
+
+    // Privacy-preserving honeypot: no tracking or external challenge provider.
+    // Keep the public response indistinguishable from a successful submission.
+    if (typeof body.website === 'string' && body.website.trim()) {
+      return apiOk(
+        { success: true, message: 'Thank you for your feedback! Our team has received your submission.' },
+        201,
+        privateNoStoreHeaders()
+      );
+    }
 
     const feedbackType = normalizeFeedbackCategory(body.type);
     if (feedbackType === null) {
