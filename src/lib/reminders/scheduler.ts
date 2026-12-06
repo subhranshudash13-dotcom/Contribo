@@ -5,20 +5,22 @@
  * Pure logic with fake-clock support, concurrency lease management, and idempotency guarantees.
  */
 
+import { randomUUID } from "node:crypto";
+
 import {
   ReminderOffset,
   REMINDER_OFFSET_MS,
   ReminderSubscription,
   ReminderOutboxJob,
   ReminderDeliveryAuditRecord,
-} from './types';
+} from "./types";
 
 /**
  * Validates whether a date string is a valid ISO 8601 UTC date-time or date.
  * Explicitly rejects undefined, empty, or unparseable formats.
  */
 export function isValidIsoDate(value: unknown): value is string {
-  if (typeof value !== 'string' || !value.trim()) return false;
+  if (typeof value !== "string" || !value.trim()) return false;
   const parsed = Date.parse(value);
   return !Number.isNaN(parsed);
 }
@@ -29,13 +31,13 @@ export function isValidIsoDate(value: unknown): value is string {
  */
 export function calculateScheduledTime(
   deadlineIso: string,
-  offset: ReminderOffset
+  offset: ReminderOffset,
 ): Date | null {
   if (!isValidIsoDate(deadlineIso)) {
     return null;
   }
   const offsetMs = REMINDER_OFFSET_MS[offset];
-  if (typeof offsetMs !== 'number') {
+  if (typeof offsetMs !== "number") {
     return null;
   }
   const deadlineMs = Date.parse(deadlineIso);
@@ -51,13 +53,10 @@ export function buildIdempotencyKey(
   programSlug: string,
   milestoneId: string,
   offset: ReminderOffset,
-  deadlineIso: string
+  deadlineIso: string,
 ): string {
   const deadlineMs = Date.parse(deadlineIso);
-  const cleanUser = (userId || 'anon').trim().toLowerCase();
-  const cleanProgram = (programSlug || 'prog').trim().toLowerCase();
-  const cleanMilestone = (milestoneId || 'milestone').trim().toLowerCase();
-  return `${cleanUser}:${cleanProgram}:${cleanMilestone}:${offset}:${deadlineMs}`;
+  return `reminder:v2:${JSON.stringify([userId, programSlug, milestoneId, offset, deadlineMs])}`;
 }
 
 /**
@@ -66,9 +65,9 @@ export function buildIdempotencyKey(
  */
 export function generateOutboxJobsForSubscription(
   subscription: ReminderSubscription,
-  now = new Date()
+  now = new Date(),
 ): ReminderOutboxJob[] {
-  if (subscription.status !== 'active') {
+  if (subscription.status !== "active") {
     return [];
   }
 
@@ -89,13 +88,15 @@ export function generateOutboxJobsForSubscription(
       subscription.programSlug,
       subscription.milestoneId,
       offset,
-      subscription.deadline
+      subscription.deadline,
     );
 
     jobs.push({
       id: `job_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`,
       idempotencyKey,
+      logicalKeyV2: idempotencyKey,
       subscriptionId: subscription.id,
+      subscriptionRevision: subscription.revision ?? 0,
       userId: subscription.userId,
       programSlug: subscription.programSlug,
       milestoneId: subscription.milestoneId,
@@ -103,7 +104,7 @@ export function generateOutboxJobsForSubscription(
       offset,
       deadline: subscription.deadline,
       scheduledFor: scheduledDate.toISOString(),
-      status: 'SCHEDULED',
+      status: "SCHEDULED",
       attempts: 0,
       maxAttempts: 3,
       leasedUntil: null,
@@ -125,7 +126,7 @@ export function generateOutboxJobsForSubscription(
 export function reconcileSubscriptionJobs(
   existingJobs: ReminderOutboxJob[],
   subscription: ReminderSubscription,
-  now = new Date()
+  now = new Date(),
 ): {
   activeJobs: ReminderOutboxJob[];
   supersededJobIds: string[];
@@ -134,9 +135,9 @@ export function reconcileSubscriptionJobs(
   const supersededJobIds: string[] = [];
 
   // If subscription is no longer active, cancel/supersede all pending jobs
-  if (subscription.status !== 'active') {
+  if (subscription.status !== "active") {
     for (const job of existingJobs) {
-      if (job.status === 'SCHEDULED' || job.status === 'LEASED') {
+      if (job.status === "SCHEDULED" || job.status === "LEASED") {
         supersededJobIds.push(job.id);
       }
     }
@@ -150,7 +151,7 @@ export function reconcileSubscriptionJobs(
   // Check if deadline has changed
   for (const job of existingJobs) {
     if (
-      (job.status === 'SCHEDULED' || job.status === 'LEASED') &&
+      (job.status === "SCHEDULED" || job.status === "LEASED") &&
       job.deadline !== subscription.deadline
     ) {
       supersededJobIds.push(job.id);
@@ -158,12 +159,18 @@ export function reconcileSubscriptionJobs(
   }
 
   const activeExisting = existingJobs.filter(
-    (j) => !supersededJobIds.includes(j.id)
+    (j) => !supersededJobIds.includes(j.id),
   );
   const existingOffsets = new Set(
     activeExisting
-      .filter((j) => j.status === 'SCHEDULED' || j.status === 'SENT')
-      .map((j) => j.offset)
+      .filter(
+        (j) =>
+          j.deadline === subscription.deadline &&
+          (j.status === "SCHEDULED" ||
+            j.status === "LEASED" ||
+            j.status === "SENT"),
+      )
+      .map((j) => j.offset),
   );
 
   const newCandidates = generateOutboxJobsForSubscription(subscription, now);
@@ -185,7 +192,7 @@ export function leaseDueJobs(
   workerId: string,
   leaseDurationMs = 30_000,
   now = new Date(),
-  limit = 20
+  limit = 20,
 ): { leased: ReminderOutboxJob[]; remaining: ReminderOutboxJob[] } {
   const nowMs = now.getTime();
   const leased: ReminderOutboxJob[] = [];
@@ -196,16 +203,24 @@ export function leaseDueJobs(
 
     const isDue = Date.parse(job.scheduledFor) <= nowMs;
     const isAvailable =
-      job.status === 'SCHEDULED' ||
-      (job.status === 'LEASED' &&
+      job.status === "SCHEDULED" ||
+      (job.status === "LEASED" &&
         job.leasedUntil &&
-        Date.parse(job.leasedUntil) < nowMs);
+        Date.parse(job.leasedUntil) <= nowMs);
 
     const hasAttemptsLeft = job.attempts < job.maxAttempts;
+    if (isDue && isAvailable && !hasAttemptsLeft) {
+      job.status = "FAILED";
+      job.lastError =
+        "Attempt budget exhausted after lease expiry; owner recovery required";
+      job.leaseId = null;
+      job.leasedUntil = null;
+      job.updatedAt = now.toISOString();
+    }
 
     if (isDue && isAvailable && hasAttemptsLeft) {
-      job.status = 'LEASED';
-      job.leaseId = workerId;
+      job.status = "LEASED";
+      job.leaseId = `${workerId}:${randomUUID()}`;
       job.leasedUntil = new Date(nowMs + leaseDurationMs).toISOString();
       job.attempts += 1;
       job.updatedAt = now.toISOString();
@@ -222,7 +237,7 @@ export function leaseDueJobs(
 export async function executeOutboxJob(
   job: ReminderOutboxJob,
   deliverFn: (job: ReminderOutboxJob) => Promise<boolean>,
-  now = new Date()
+  now = new Date(),
 ): Promise<{
   job: ReminderOutboxJob;
   auditRecord: ReminderDeliveryAuditRecord;
@@ -233,11 +248,12 @@ export async function executeOutboxJob(
   try {
     success = await deliverFn(job);
     if (!success) {
-      errorSummary = 'Delivery handler returned failure';
+      errorSummary = "Delivery handler returned failure";
     }
-  } catch (err: unknown) {
+  } catch {
     success = false;
-    errorSummary = err instanceof Error ? err.message : 'Unknown delivery error';
+    // Provider errors may contain credentials; never persist their raw message.
+    errorSummary = "Delivery handler threw an error";
   }
 
   const updatedJob: ReminderOutboxJob = {
@@ -246,7 +262,7 @@ export async function executeOutboxJob(
   };
 
   if (success) {
-    updatedJob.status = 'SENT';
+    updatedJob.status = "SENT";
     updatedJob.sentAt = now.toISOString();
     updatedJob.leasedUntil = null;
     updatedJob.leaseId = null;
@@ -254,14 +270,16 @@ export async function executeOutboxJob(
   } else {
     updatedJob.lastError = errorSummary;
     if (updatedJob.attempts >= updatedJob.maxAttempts) {
-      updatedJob.status = 'FAILED';
+      updatedJob.status = "FAILED";
       updatedJob.leasedUntil = null;
       updatedJob.leaseId = null;
     } else {
       // Return to SCHEDULED for exponential retry backoff
-      updatedJob.status = 'SCHEDULED';
+      updatedJob.status = "SCHEDULED";
       const backoffMs = Math.pow(2, updatedJob.attempts) * 1000;
-      updatedJob.scheduledFor = new Date(now.getTime() + backoffMs).toISOString();
+      updatedJob.scheduledFor = new Date(
+        now.getTime() + backoffMs,
+      ).toISOString();
       updatedJob.leasedUntil = null;
       updatedJob.leaseId = null;
     }
@@ -274,10 +292,37 @@ export async function executeOutboxJob(
     programSlug: job.programSlug,
     milestoneId: job.milestoneId,
     offset: job.offset,
-    status: success ? 'SENT' : updatedJob.status === 'FAILED' ? 'FAILED' : 'FAILED',
+    status: success
+      ? "SENT"
+      : updatedJob.status === "FAILED"
+        ? "FAILED"
+        : "FAILED",
     timestamp: now.toISOString(),
     errorSummary: errorSummary ? errorSummary.slice(0, 100) : null,
   };
 
   return { job: updatedJob, auditRecord };
+}
+
+/** Completion is accepted only by the current lease and subscription generation. */
+export function ownsReminderLease(
+  current: ReminderOutboxJob | null | undefined,
+  claim: ReminderOutboxJob,
+  subscription: ReminderSubscription | null | undefined,
+  now: Date,
+): boolean {
+  return (
+    !!current &&
+    !!subscription &&
+    subscription.status === "active" &&
+    current.status === "LEASED" &&
+    current.leaseId === claim.leaseId &&
+    !!claim.leaseId &&
+    !!current.leasedUntil &&
+    Date.parse(current.leasedUntil) > now.getTime() &&
+    current.deadline === subscription.deadline &&
+    claim.deadline === subscription.deadline &&
+    (current.subscriptionRevision ?? 0) === (subscription.revision ?? 0) &&
+    (claim.subscriptionRevision ?? 0) === (subscription.revision ?? 0)
+  );
 }
