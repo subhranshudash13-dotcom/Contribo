@@ -1,5 +1,5 @@
 /** Account-scoped reminder persistence. Configured Mongo failures never fork into memory. */
-import type { ClientSession, Db } from "mongodb";
+import type { ClientSession, Db, Filter } from "mongodb";
 import { randomUUID } from "node:crypto";
 import { getDb } from "../db";
 import type {
@@ -46,8 +46,9 @@ const revisionFilter = (revision = 0) =>
 const auditFor = (
   job: ReminderOutboxJob,
   now: Date,
+  expiredToken = job.leaseId ?? job.updatedAt,
 ): ReminderDeliveryAuditRecord => ({
-  id: `expired:${job.id}:${job.attempts}`,
+  id: `expired:${job.id}:${expiredToken}`,
   jobId: job.id,
   userId: job.userId,
   programSlug: job.programSlug,
@@ -71,6 +72,58 @@ async function persistAudit(
       { upsert: true, session },
     );
 }
+async function scheduleJob(
+  db: Db | null,
+  candidate: ReminderOutboxJob,
+  session?: ClientSession,
+): Promise<boolean> {
+  const identity = {
+    userId: candidate.userId,
+    programSlug: candidate.programSlug,
+    milestoneId: candidate.milestoneId,
+    offset: candidate.offset,
+    deadline: candidate.deadline,
+  };
+  const existing = db
+    ? await db
+        .collection<ReminderOutboxJob>(JOBS)
+        .findOne(
+          { $or: [{ logicalKeyV2: candidate.logicalKeyV2 }, identity] },
+          { session },
+        )
+    : [...memoryOutbox.values()].find(
+        (job) =>
+          job.logicalKeyV2 === candidate.logicalKeyV2 ||
+          (job.userId === candidate.userId &&
+            job.programSlug === candidate.programSlug &&
+            job.milestoneId === candidate.milestoneId &&
+            job.offset === candidate.offset &&
+            Date.parse(job.deadline) === Date.parse(candidate.deadline)),
+      );
+  if (existing?.status === "SENT") return false;
+  const terminal = existing?.status === "FAILED";
+  const job: ReminderOutboxJob = {
+    ...candidate,
+    id: existing?.id ?? candidate.id,
+    // Preserve old receipt identity while migrating the unambiguous logical key.
+    idempotencyKey: existing?.idempotencyKey ?? candidate.idempotencyKey,
+    createdAt: existing?.createdAt ?? candidate.createdAt,
+    attempts:
+      existing && ["SCHEDULED", "LEASED", "FAILED"].includes(existing.status)
+        ? existing.attempts
+        : 0,
+    ...(terminal
+      ? { status: "FAILED" as const, lastError: existing!.lastError }
+      : {}),
+  };
+  if (db)
+    await db
+      .collection<ReminderOutboxJob>(JOBS)
+      .updateOne({ id: job.id }, { $set: job }, { upsert: true, session });
+  else memoryOutbox.set(job.id, job);
+  return !terminal;
+}
+
 export function resetRemindersMemoryStore(): void {
   memorySubscriptions.clear();
   memoryOutbox.clear();
@@ -107,35 +160,22 @@ export async function createReminderSubscription(params: {
   };
   const jobs = generateOutboxJobsForSubscription(subscription, now);
   const db = await database();
+  let scheduledJobsCount = 0;
   if (db)
-    await atomic(db, async (session) => {
+    scheduledJobsCount = await atomic(db, async (session) => {
       await db
         .collection<ReminderSubscription>(SUBS)
         .insertOne(subscription, { session });
-      for (const job of jobs)
-        await db
-          .collection<ReminderOutboxJob>(JOBS)
-          .updateOne(
-            { idempotencyKey: job.idempotencyKey },
-            { $setOnInsert: job },
-            { upsert: true, session },
-          );
+      let count = 0;
+      for (const job of jobs) if (await scheduleJob(db, job, session)) count++;
+      return count;
     });
   else {
     memorySubscriptions.set(subscription.id, subscription);
-    for (const job of jobs) {
-      if (
-        ![...memoryOutbox.values()].some(
-          (existing) => existing.idempotencyKey === job.idempotencyKey,
-        )
-      )
-        memoryOutbox.set(job.id, job);
-    }
+    for (const job of jobs)
+      if (await scheduleJob(null, job)) scheduledJobsCount++;
   }
-  return {
-    subscription: structuredClone(subscription),
-    scheduledJobsCount: jobs.length,
-  };
+  return { subscription: structuredClone(subscription), scheduledJobsCount };
 }
 
 export async function getUserSubscriptions(
@@ -169,16 +209,14 @@ export async function cancelReminderSubscription(
   };
   if (db)
     return atomic(db, async (session) => {
-      const result = await db
-        .collection(SUBS)
-        .updateOne(
-          { id: subscriptionId, userId },
-          {
-            $set: { status: "cancelled", updatedAt: now.toISOString() },
-            $inc: { revision: 1 },
-          },
-          { session },
-        );
+      const result = await db.collection(SUBS).updateOne(
+        { id: subscriptionId, userId },
+        {
+          $set: { status: "cancelled", updatedAt: now.toISOString() },
+          $inc: { revision: 1 },
+        },
+        { session },
+      );
       if (!result.matchedCount)
         return {
           success: false,
@@ -257,44 +295,32 @@ export async function updateMilestoneDeadline(params: {
       now,
     );
     if (db) {
-      await db
-        .collection(SUBS)
-        .updateOne(
-          { id: sub.id },
-          {
-            $set: {
-              deadline: revised.deadline,
-              revision: revised.revision,
-              updatedAt: revised.updatedAt,
-            },
+      await db.collection(SUBS).updateOne(
+        { id: sub.id },
+        {
+          $set: {
+            deadline: revised.deadline,
+            revision: revised.revision,
+            updatedAt: revised.updatedAt,
           },
-          { session },
-        );
-      await db
-        .collection(JOBS)
-        .updateMany(
-          {
-            id: { $in: supersededJobIds },
-            status: { $in: ["SCHEDULED", "LEASED"] },
+        },
+        { session },
+      );
+      await db.collection(JOBS).updateMany(
+        {
+          id: { $in: supersededJobIds },
+          status: { $in: ["SCHEDULED", "LEASED"] },
+        },
+        {
+          $set: {
+            status: "SUPERSEDED",
+            leaseId: null,
+            leasedUntil: null,
+            updatedAt: now.toISOString(),
           },
-          {
-            $set: {
-              status: "SUPERSEDED",
-              leaseId: null,
-              leasedUntil: null,
-              updatedAt: now.toISOString(),
-            },
-          },
-          { session },
-        );
-      for (const job of newJobs)
-        await db
-          .collection<ReminderOutboxJob>(JOBS)
-          .updateOne(
-            { idempotencyKey: job.idempotencyKey },
-            { $setOnInsert: job },
-            { upsert: true, session },
-          );
+        },
+        { session },
+      );
     } else {
       memorySubscriptions.set(sub.id, revised);
       for (const id of supersededJobIds)
@@ -304,15 +330,12 @@ export async function updateMilestoneDeadline(params: {
           leasedUntil: null,
           updatedAt: now.toISOString(),
         });
-      for (const job of newJobs)
-        if (
-          ![...memoryOutbox.values()].some(
-            (j) => j.idempotencyKey === job.idempotencyKey,
-          )
-        )
-          memoryOutbox.set(job.id, job);
     }
-    return { reconciledCount: newJobs.length };
+    let reconciledCount = 0;
+    for (const job of newJobs)
+      if (await scheduleJob(db, job, session)) reconciledCount++;
+
+    return { reconciledCount };
   };
   return db ? atomic(db, update) : update();
 }
@@ -420,36 +443,60 @@ export async function processOutboxQueue(params: {
     epoch = (params.now || new Date()).getTime();
   const clock = () => new Date(epoch + Date.now() - start);
   const db = await database();
-  const claims: ReminderOutboxJob[] = [];
-  if (db) {
-    // Each candidate is rechecked with a single-document compare-and-set inside the transaction.
-    const candidates = await db
-      .collection<ReminderOutboxJob>(JOBS)
-      .find({
-        status: { $in: ["SCHEDULED", "LEASED"] },
-        scheduledFor: { $lte: clock().toISOString() },
-      })
-      .sort({ scheduledFor: 1, id: 1 })
-      .limit(limit)
-      .toArray();
-    for (const candidate of candidates) {
-      const claim = await atomic(db, async (session) => {
-        const current = await db
+  const availability: Filter<ReminderOutboxJob> = {
+    $or: [
+      { status: "SCHEDULED" },
+      { status: "LEASED", leasedUntil: { $lte: clock().toISOString() } },
+    ],
+  };
+  const candidates = db
+    ? await db
+        .collection<ReminderOutboxJob>(JOBS)
+        .find({
+          ...availability,
+          scheduledFor: { $lte: clock().toISOString() },
+        })
+        .sort({ scheduledFor: 1, id: 1 })
+        .limit(limit)
+        .toArray()
+    : [...memoryOutbox.values()]
+        .filter(
+          (job) =>
+            Date.parse(job.scheduledFor) <= clock().getTime() &&
+            (job.status === "SCHEDULED" ||
+              (job.status === "LEASED" &&
+                !!job.leasedUntil &&
+                Date.parse(job.leasedUntil) <= clock().getTime())),
+        )
+        .sort((a, b) => a.scheduledFor.localeCompare(b.scheduledFor))
+        .slice(0, limit);
+  let processed = 0,
+    successes = 0,
+    failures = 0;
+  for (const candidate of candidates) {
+    let claim: ReminderOutboxJob | null = null;
+    if (db)
+      claim = await atomic(db, async (session) => {
+        const previous = await db
           .collection<ReminderOutboxJob>(JOBS)
           .findOne({ id: candidate.id }, { session });
-        if (!current) return null;
+        if (!previous) return null;
         const now = clock(),
-          result = leaseDueJobs([current], params.workerId, duration, now, 1),
+          result = leaseDueJobs([previous], params.workerId, duration, now, 1),
           updated = result.remaining[0];
-        if (!result.leased.length && updated.status !== "FAILED") return null;
+        if (
+          !result.leased.length &&
+          !(updated.status === "FAILED" && previous.status !== "FAILED")
+        )
+          return null;
         const changed = await db
           .collection(JOBS)
           .updateOne(
             {
-              id: current.id,
-              status: current.status,
-              leaseId: current.leaseId,
-              attempts: current.attempts,
+              id: previous.id,
+              status: previous.status,
+              leaseId: previous.leaseId,
+              attempts: previous.attempts,
             },
             {
               $set: {
@@ -465,37 +512,33 @@ export async function processOutboxQueue(params: {
           );
         if (!changed.modifiedCount) return null;
         if (updated.status === "FAILED") {
-          await persistAudit(db, auditFor(updated, now), session);
+          await persistAudit(
+            db,
+            auditFor(updated, now, previous.leaseId ?? previous.updatedAt),
+            session,
+          );
           return null;
         }
         return updated;
       });
-      if (claim) claims.push(claim);
-    }
-  } else {
-    const now = clock(),
-      result = leaseDueJobs(
-        [...memoryOutbox.values()],
-        params.workerId,
-        duration,
-        now,
-        limit,
-      );
-    // Publish claims synchronously before the first awaited delivery.
-    for (const job of result.remaining) {
-      const previous = memoryOutbox.get(job.id)!;
-      if (job.status === "FAILED" && previous.status !== "FAILED") {
-        const audit = auditFor(job, now);
+    else {
+      const previous = memoryOutbox.get(candidate.id);
+      if (!previous) continue;
+      const now = clock(),
+        result = leaseDueJobs([previous], params.workerId, duration, now, 1),
+        updated = result.remaining[0];
+      memoryOutbox.set(updated.id, updated);
+      if (updated.status === "FAILED" && previous.status !== "FAILED") {
+        const audit = auditFor(
+          updated,
+          now,
+          previous.leaseId ?? previous.updatedAt,
+        );
         memoryAudit.set(audit.id, audit);
       }
-      memoryOutbox.set(job.id, job);
+      claim = result.leased[0] ?? null;
     }
-    claims.push(...result.leased);
-  }
-  let processed = 0,
-    successes = 0,
-    failures = 0;
-  for (const claim of claims) {
+    if (!claim) continue;
     const current = db
       ? await db.collection<ReminderOutboxJob>(JOBS).findOne({ id: claim.id })
       : memoryOutbox.get(claim.id);
@@ -530,32 +573,28 @@ export async function processOutboxQueue(params: {
       if (!ownsReminderLease(live, claim, subscription, clock())) return false;
       if (db) {
         // Write the subscription too: cancellation/deadline edits must conflict with this transaction.
-        const fence = await db
-          .collection(SUBS)
-          .updateOne(
-            {
-              id: subscription!.id,
-              status: "active",
-              deadline: claim.deadline,
-              ...revisionFilter(claim.subscriptionRevision),
-            },
-            { $inc: { deliveryFence: 1 } },
-            { session },
-          );
+        const fence = await db.collection(SUBS).updateOne(
+          {
+            id: subscription!.id,
+            status: "active",
+            deadline: claim.deadline,
+            ...revisionFilter(claim.subscriptionRevision),
+          },
+          { $inc: { deliveryFence: 1 } },
+          { session },
+        );
         if (!fence.matchedCount) return false;
         const fields = { ...completed.job };
-        const result = await db
-          .collection(JOBS)
-          .updateOne(
-            {
-              id: claim.id,
-              status: "LEASED",
-              leaseId: claim.leaseId,
-              leasedUntil: { $gt: clock().toISOString() },
-            },
-            { $set: fields },
-            { session },
-          );
+        const result = await db.collection(JOBS).updateOne(
+          {
+            id: claim.id,
+            status: "LEASED",
+            leaseId: claim.leaseId,
+            leasedUntil: { $gt: clock().toISOString() },
+          },
+          { $set: fields },
+          { session },
+        );
         if (!result.modifiedCount) return false;
         await persistAudit(db, record, session!);
       } else {

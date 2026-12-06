@@ -56,10 +56,7 @@ export function buildIdempotencyKey(
   deadlineIso: string,
 ): string {
   const deadlineMs = Date.parse(deadlineIso);
-  const cleanUser = (userId || "anon").trim().toLowerCase();
-  const cleanProgram = (programSlug || "prog").trim().toLowerCase();
-  const cleanMilestone = (milestoneId || "milestone").trim().toLowerCase();
-  return `${cleanUser}:${cleanProgram}:${cleanMilestone}:${offset}:${deadlineMs}`;
+  return `reminder:v2:${JSON.stringify([userId, programSlug, milestoneId, offset, deadlineMs])}`;
 }
 
 /**
@@ -97,6 +94,7 @@ export function generateOutboxJobsForSubscription(
     jobs.push({
       id: `job_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`,
       idempotencyKey,
+      logicalKeyV2: idempotencyKey,
       subscriptionId: subscription.id,
       subscriptionRevision: subscription.revision ?? 0,
       userId: subscription.userId,

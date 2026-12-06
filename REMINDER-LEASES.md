@@ -27,3 +27,16 @@ Run node --test tests/deadline-reminders-outbox.test.mjs. To test real transacti
 set REMINDER_TEST_MONGO_URI to a local replica URI and run
 node --test tests/reminder-mongo.test.mjs. The suite creates and drops only a randomly
 named reminder_test_* database and uses a local notification sink, without API keys.
+
+Export the same MONGODB_URI and MONGODB_DB as the workers before running index setup;
+the script intentionally does not load .env files. Database selection matches the app
+(trimmed override, URI path, then contribo). It backfills a structured v2 logical key
+while preserving old idempotency/receipt keys. Stop reminder writes during this migration
+and reconcile legacy duplicate v2 tuples before enabling its unique index. New tuple
+keys preserve exact account IDs and cannot collide through colon separators.
+Resubscription and deadline restoration reactivate unsent obsolete jobs under the
+current manageable subscription; accepted sends stay terminal. Failed jobs still
+require explicit owner recovery. Counts report jobs actually scheduled.
+CRON_SECRET is required for the process API; missing or incorrect credentials fail
+closed. It is a locally chosen secret, not an external provider/API key. Queue batches
+claim each candidate immediately before delivery, so waiting jobs consume no attempts.

@@ -612,3 +612,150 @@ for (const action of ["cancel", "deadline"])
       0,
     );
   });
+
+test("logical tuple keys preserve exact accounts and cannot collide on separators", () => {
+  assert.notEqual(
+    buildIdempotencyKey("alice", "alpha:beta", "gamma", "2d", "2026-03-31"),
+    buildIdempotencyKey("alice", "alpha", "beta:gamma", "2d", "2026-03-31"),
+  );
+  assert.notEqual(
+    buildIdempotencyKey("Alice", "alpha", "gamma", "2d", "2026-03-31"),
+    buildIdempotencyKey("alice", "alpha", "gamma", "2d", "2026-03-31"),
+  );
+});
+test("resubscription and A-B-A deadline edits restore a manageable unsent reminder", async () => {
+  const first = await seedDue();
+  await cancelReminderSubscription("alice", first.subscription.id, createdAt);
+  const second = await seedDue();
+  assert.equal(second.scheduledJobsCount, 1);
+  assert.equal(
+    getInMemoryOutboxJobs()[0].subscriptionId,
+    second.subscription.id,
+  );
+  await updateMilestoneDeadline({
+    userId: "alice",
+    programSlug: "gsoc",
+    milestoneId: "submit",
+    newDeadline: "2026-04-15T18:00:00Z",
+    now: createdAt,
+  });
+  await updateMilestoneDeadline({
+    userId: "alice",
+    programSlug: "gsoc",
+    milestoneId: "submit",
+    newDeadline: "2026-03-31T18:00:00Z",
+    now: createdAt,
+  });
+  assert.equal(
+    (await processOutboxQueue({ workerId: "restored", now: dueAt })).successes,
+    1,
+  );
+  const third = await seedDue();
+  assert.equal(third.scheduledJobsCount, 0);
+  assert.equal(
+    (await getUserDeliveryAudit("alice")).filter((a) => a.status === "SENT")
+      .length,
+    1,
+  );
+});
+test("waiting candidates are not leased or charged while an earlier sink is blocked", async () => {
+  await createReminderSubscription({
+    userId: "alice",
+    programSlug: "gsoc",
+    milestoneId: "submit",
+    milestoneLabel: "Submit",
+    deadline: "2026-03-31T18:00:00Z",
+    offsets: ["7d", "2d"],
+    now: createdAt,
+  });
+  let release, enter;
+  const gate = new Promise((resolve) => (release = resolve)),
+    entered = new Promise((resolve) => (enter = resolve));
+  const worker = processOutboxQueue({
+    workerId: "serial",
+    now: dueAt,
+    deliverFn: async () => {
+      enter();
+      await gate;
+      return true;
+    },
+  });
+  try {
+    await Promise.race([
+      entered,
+      worker.then(() => {
+        throw Error("Worker ended before sink");
+      }),
+    ]);
+    const waiting = getInMemoryOutboxJobs().find(
+      (job) => job.status === "SCHEDULED",
+    );
+    assert.ok(waiting);
+    assert.equal(waiting.attempts, 0);
+    assert.equal(waiting.leaseId, null);
+  } finally {
+    release();
+    await worker;
+  }
+});
+
+test("process API fails closed without the local cron secret", async () => {
+  let calls = 0;
+  const route = sourceLoader({
+    "@/lib/api": {
+      apiError: (error, status) =>
+        new Response(JSON.stringify({ error }), { status }),
+      apiOk: (body, status) => new Response(JSON.stringify(body), { status }),
+      privateNoStoreHeaders: () => ({}),
+    },
+    "@/lib/security": { safeLogError: () => {} },
+    "@/lib/repositories/reminders": {
+      processOutboxQueue: async () => {
+        calls++;
+        return { processed: 0, successes: 0, failures: 0 };
+      },
+    },
+  })("src/app/api/reminders/process/route.ts");
+  const previous = process.env.CRON_SECRET;
+  try {
+    delete process.env.CRON_SECRET;
+    assert.equal(
+      (
+        await route.POST(
+          new Request("http://localhost/api/reminders/process", {
+            method: "POST",
+          }),
+        )
+      ).status,
+      401,
+    );
+    process.env.CRON_SECRET = "local-test-secret";
+    assert.equal(
+      (
+        await route.POST(
+          new Request("http://localhost/api/reminders/process", {
+            method: "POST",
+            headers: { "x-cron-secret": "wrong" },
+          }),
+        )
+      ).status,
+      401,
+    );
+    assert.equal(calls, 0);
+    assert.equal(
+      (
+        await route.POST(
+          new Request("http://localhost/api/reminders/process", {
+            method: "POST",
+            headers: { "x-cron-secret": "local-test-secret" },
+          }),
+        )
+      ).status,
+      200,
+    );
+    assert.equal(calls, 1);
+  } finally {
+    if (previous === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = previous;
+  }
+});

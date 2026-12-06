@@ -43,6 +43,7 @@ export interface ReminderSubscription {
 export interface ReminderOutboxJob {
   id: string;
   idempotencyKey: string;
+  logicalKeyV2?: string;
   subscriptionId: string;
   subscriptionRevision?: number;
   userId: string;
