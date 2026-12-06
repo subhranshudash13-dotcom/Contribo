@@ -40,3 +40,6 @@ require explicit owner recovery. Counts report jobs actually scheduled.
 CRON_SECRET is required for the process API; missing or incorrect credentials fail
 closed. It is a locally chosen secret, not an external provider/API key. Queue batches
 claim each candidate immediately before delivery, so waiting jobs consume no attempts.
+
+The optional local tests/reminder-index-setup.test.mjs suite verifies trimmed database
+selection, legacy receipt preservation and the unique logical-key index.
