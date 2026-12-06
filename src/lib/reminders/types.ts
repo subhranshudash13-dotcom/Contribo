@@ -5,25 +5,25 @@
  * and the Durable Scheduling Outbox (Issue #186).
  */
 
-export type ReminderOffset = '7d' | '2d' | '24h' | '2h' | '1h';
+export type ReminderOffset = "7d" | "2d" | "24h" | "2h" | "1h";
 
 export const REMINDER_OFFSET_MS: Record<ReminderOffset, number> = {
-  '7d': 7 * 24 * 60 * 60 * 1000,
-  '2d': 2 * 24 * 60 * 60 * 1000,
-  '24h': 24 * 60 * 60 * 1000,
-  '2h': 2 * 60 * 60 * 1000,
-  '1h': 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "2d": 2 * 24 * 60 * 60 * 1000,
+  "24h": 24 * 60 * 60 * 1000,
+  "2h": 2 * 60 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
 };
 
 export type ReminderJobStatus =
-  | 'SCHEDULED'
-  | 'LEASED'
-  | 'SENT'
-  | 'FAILED'
-  | 'CANCELLED'
-  | 'SUPERSEDED';
+  | "SCHEDULED"
+  | "LEASED"
+  | "SENT"
+  | "FAILED"
+  | "CANCELLED"
+  | "SUPERSEDED";
 
-export type ReminderSubscriptionStatus = 'active' | 'cancelled' | 'completed';
+export type ReminderSubscriptionStatus = "active" | "cancelled" | "completed";
 
 export interface ReminderSubscription {
   id: string;
@@ -33,8 +33,9 @@ export interface ReminderSubscription {
   milestoneLabel: string;
   deadline: string; // ISO 8601 UTC
   offsets: ReminderOffset[];
-  notificationChannel: 'in_app' | 'email';
+  notificationChannel: "in_app" | "email";
   status: ReminderSubscriptionStatus;
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -43,6 +44,7 @@ export interface ReminderOutboxJob {
   id: string;
   idempotencyKey: string;
   subscriptionId: string;
+  subscriptionRevision?: number;
   userId: string;
   programSlug: string;
   milestoneId: string;
@@ -68,7 +70,7 @@ export interface ReminderDeliveryAuditRecord {
   programSlug: string;
   milestoneId: string;
   offset: ReminderOffset;
-  status: 'SENT' | 'FAILED' | 'CANCELLED';
+  status: "SENT" | "FAILED" | "CANCELLED" | "RECOVERED";
   timestamp: string;
   errorSummary: string | null;
 }
