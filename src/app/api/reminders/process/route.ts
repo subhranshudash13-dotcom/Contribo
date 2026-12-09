@@ -1,6 +1,6 @@
-import { apiError, apiOk, privateNoStoreHeaders } from '@/lib/api';
-import { processOutboxQueue } from '@/lib/repositories/reminders';
-import { safeLogError } from '@/lib/security';
+import { apiError, apiOk, privateNoStoreHeaders } from "@/lib/api";
+import { processOutboxQueue } from "@/lib/repositories/reminders";
+import { safeLogError } from "@/lib/security";
 
 /**
  * POST /api/reminders/process
@@ -10,11 +10,11 @@ import { safeLogError } from '@/lib/security';
 export async function POST(req: Request) {
   try {
     const cronSecret = process.env.CRON_SECRET;
-    const authHeader = req.headers.get('x-cron-secret');
+    const authHeader = req.headers.get("x-cron-secret");
 
-    // If secret configured, verify it
-    if (cronSecret && authHeader !== cronSecret) {
-      return apiError('Unauthorized cron invocation', 401);
+    // Durable queue processing must never be publicly callable.
+    if (!cronSecret || authHeader !== cronSecret) {
+      return apiError("Unauthorized cron invocation", 401);
     }
 
     const workerId = `worker_${Math.random().toString(36).slice(2, 8)}`;
@@ -32,10 +32,10 @@ export async function POST(req: Request) {
         ...result,
       },
       200,
-      privateNoStoreHeaders()
+      privateNoStoreHeaders(),
     );
   } catch (error) {
-    safeLogError('POST /api/reminders/process failed:', error);
-    return apiError('Failed to process reminder outbox', 500);
+    safeLogError("POST /api/reminders/process failed:", error);
+    return apiError("Failed to process reminder outbox", 500);
   }
 }
